@@ -63,14 +63,34 @@ Add to `~/kite/.env`, quoting as CLAUDE.md says:
 
 ```bash
 DATA_DIR='/home/ubuntu/kite/data'
-GUNICORN_BIND='127.0.0.1:8080'
+GUNICORN_BIND='127.0.0.1:8080,127.0.0.1:8081'
+PUBLIC_PORT='8081'
 WEB_CONCURRENCY='1'
 HEAVY_JOB_LOCK='/home/ubuntu/kite/data/heavy_job.lock'
 ORACLE_VPS_URL='http://127.0.0.1:5001'
 ```
 
-The API now reaches the executor over loopback. Port 5001 never needs to
-open.
+The API now reaches the executor over loopback, so port 5001 never needs
+to open. That also means the public API can place orders, so three
+protections are in place:
+
+- **Fail closed.** The API refuses to start if `UPLOAD_TOKEN` is empty
+  while it can reach the executor, and the executor refuses to start
+  without `EXECUTOR_SECRET`. Previously both silently let everyone in.
+- **PIN guessing.** Funnel traffic arrives on 8081, and cron scripts use
+  8080. Ten wrong tokens on 8081 within 15 min lock 8081 for 15 min and
+  send a Telegram alert. 8080 is never locked, so an attacker can't stop
+  your crons. The lockout still makes `UPLOAD_TOKEN` (your dashboard
+  PIN) guessable at about 1,000 tries a day: **a 4-digit PIN falls within
+  about 10 days**, while 6 digits would take years. Longer is better, so
+  use 8+ mixed characters if typing it is bearable.
+- **Executor on loopback.** `kite_executor.py` now listens on 127.0.0.1
+  by default (`EXECUTOR_BIND` overrides it). Without this, installing
+  Tailscale would expose it on the tailnet interface, which Oracle's
+  firewall doesn't cover. Restart the executor after `git pull`, then
+  check with `ss -ltn | grep 5001`: it must show `127.0.0.1:5001`. If it
+  is started some other way than `python kite_executor.py` (gunicorn,
+  for example), set the bind address there instead.
 
 ## 2. Copy the data
 
@@ -114,30 +134,55 @@ Every line must be ✅ (⚠️ on the two time-dependent endpoints is fine if
 it is only a timestamp). If anything is ❌, stop: Railway is still live and
 untouched.
 
-## 4. Make it public
+## 4. Make it public: Tailscale Funnel
 
-The dashboard runs in the browser, so the API needs a stable public HTTPS
-address. Without a domain, there are two options:
+Funnel gives the VPS a stable public HTTPS address,
+`https://<machine>.<tailnet>.ts.net`, with no domain and no inbound
+port: Tailscale's relays carry the traffic over the VPS's own outbound
+connection.
 
-- **Buy a cheap domain** and add it to Cloudflare, then use a named Cloudflare
-  Tunnel (`cloudflared tunnel create`, route `api.<domain>` →
-  `http://127.0.0.1:8080`). This is what CLAUDE.md planned.
-- **Tailscale Funnel.** It gives a stable `https://<machine>.<tailnet>.ts.net`
-  address with no domain needed: `tailscale funnel --bg 8080`.
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up                    # prints a login URL; open it on your phone or laptop
+sudo tailscale funnel --bg 8081      # https://<machine>.<tailnet>.ts.net → 127.0.0.1:8081
+tailscale funnel status              # shows the public URL
+```
 
-Either way, no port opens on the VPS. Do **not** use a `trycloudflare.com`
-quick tunnel: its address changes on every restart.
+The first `funnel` run may print a link to turn on HTTPS certificates and
+Funnel for your tailnet. Approve it in the admin console and run the
+command again. `--bg` keeps the config across restarts. To turn it off,
+run `sudo tailscale funnel --https=443 off`.
+
+These commands are from memory of Tailscale's CLI and haven't been
+checked against its current docs. If one is rejected, `tailscale funnel
+--help` is authoritative. Whatever the syntax, the point that matters is
+**8081, not 8080**. Funnel must target the public port, or the lockout
+can't tell the internet from your crons.
+
+Check it from a machine that isn't the VPS:
+
+```bash
+curl -s https://<machine>.<tailnet>.ts.net/health
+```
+
+Then rename the machine to something that won't change, e.g. `sudo tailscale set
+--hostname=kite`: the dashboard hard-codes this address.
 
 ## 5. Cut over
 
 1. VPS `.env`: `API_URL='http://127.0.0.1:8080'`. Local scripts never
    depend on the tunnel.
 2. `index.html`: change the one `const API=` line at the top of the first
-   `<script>`, then redeploy Pages.
+   `<script>` to the Funnel URL, then redeploy Pages.
 3. Open the dashboard, unlock with the PIN, and check positions, history
    and the swing tab. Trigger a scan from the dashboard and watch it
    finish.
-4. `crontab -e` and append `deploy/vps/crontab.txt`. Re-enable the swing
+4. When Kite Connect is reinstated: in the Zerodha developer console,
+   set the redirect URL to `https://<funnel-url>/kite/callback` and the
+   postback URL to `https://<funnel-url>/kite/postback`. They still name
+   the Railway domain. Postbacks are now checksum-verified, because
+   `KITE_API_SECRET` is in the VPS `.env`. Railway's `web` never had it.
+5. `crontab -e` and append `deploy/vps/crontab.txt`. Re-enable the swing
    scanner lines. Once you've checked the old wrappers, switch them to the
    `--heavy` versions.
 
@@ -158,7 +203,7 @@ comes before step 5, and the window should stay short.
 |---|---|
 | executor (existing) | unchanged |
 | API, 1 worker × 4 threads | ~60 MB |
-| cloudflared / tailscaled | ~35 MB |
+| tailscaled | ~35 MB |
 | swing scanner / monthly screener | the large one; one at a time via the lock |
 
 `journalctl -k | grep -i oom` after the first week tells you if the

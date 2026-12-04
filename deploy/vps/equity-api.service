@@ -5,8 +5,8 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now equity-api
 #   journalctl -u equity-api -f
 #
-# Listens on 127.0.0.1 only (GUNICORN_BIND in .env). The public reaches it
-# through the tunnel; cron scripts on this box use http://127.0.0.1:8080.
+# Listens on 127.0.0.1 only (GUNICORN_BIND in .env): 8081 is what Tailscale
+# Funnel forwards the public to, 8080 is for cron scripts on this box.
 
 [Unit]
 Description=Equity advisor API (gunicorn api:app)

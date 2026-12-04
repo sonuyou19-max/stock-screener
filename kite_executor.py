@@ -40,6 +40,10 @@ API_KEY          = os.environ["KITE_API_KEY"]
 API_SECRET       = os.environ["KITE_API_SECRET"]
 TOKEN_FILE       = os.path.join(BASE_DIR, "access_token.txt")
 EXECUTOR_SECRET  = os.environ.get("EXECUTOR_SECRET", "")
+# Every caller (the API and the entry/cancel/alerter crons) runs on this
+# machine, so listen on loopback only. Anything else — the tailnet
+# interface included — would reach order placement.
+EXECUTOR_BIND    = os.environ.get("EXECUTOR_BIND", "127.0.0.1")
 
 app = Flask(__name__)
 logging.basicConfig(
@@ -791,5 +795,9 @@ def get_historical():
 
 
 if __name__ == "__main__":
-    log.info("Kite executor starting on 0.0.0.0:5001 …")
-    app.run(host="0.0.0.0", port=5001, debug=False)
+    if not EXECUTOR_SECRET:
+        # _check_auth() passes everything when the secret is empty.
+        raise SystemExit("kite_executor.py: EXECUTOR_SECRET is empty — refusing to "
+                         "serve order placement without it.")
+    log.info("Kite executor starting on %s:5001 …", EXECUTOR_BIND)
+    app.run(host=EXECUTOR_BIND, port=5001, debug=False)
