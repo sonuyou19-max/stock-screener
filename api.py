@@ -39,11 +39,70 @@ def _q(symbol: str) -> str:
 # ── Write protection ─────────────────────────────────────────────
 # Every /upload endpoint is reachable from the public internet and the
 # API URL ships inside the public dashboard HTML. When UPLOAD_TOKEN is
-# set (Railway env var), all POST */upload* requests must carry a
-# matching X-Upload-Token header. Unset = open (backwards compatible).
+# set, all POST */upload* requests must carry a matching X-Upload-Token
+# header. Unset = open (backwards compatible) — but see the startup
+# check below: an API that can reach the executor refuses to run open.
 UPLOAD_TOKEN = os.getenv("UPLOAD_TOKEN", "")
 
+if os.getenv("ORACLE_VPS_URL") and not UPLOAD_TOKEN:
+    # The token is all that stands between the internet and
+    # /kite/place-order. Failing open here would let anyone trade.
+    raise SystemExit("api.py: UPLOAD_TOKEN is empty but ORACLE_VPS_URL is set — "
+                     "refusing to expose order placement without a token.")
+
+# Requests arriving on PUBLIC_PORT came through the tunnel; others came
+# from cron scripts on the same machine. Only public requests count
+# toward the lockout, so a guessing attacker cannot lock the crons out.
+# Unset (Railway): every request is public.
+PUBLIC_PORT = os.getenv("PUBLIC_PORT", "")
+AUTH_MAX_FAILS = 10            # wrong tokens allowed per window
+AUTH_WINDOW_SEC = 15 * 60
+AUTH_LOCKOUT_SEC = 15 * 60
+_auth_fails: list = []         # timestamps of recent public failures
+_auth_locked_until = 0.0
+_auth_lock = threading.Lock()
+
 _WRITE_PATH_MARKERS = ("/upload", "/add", "/remove", "/trigger", "/queue")
+
+
+def _is_public_request() -> bool:
+    return not PUBLIC_PORT or str(request.environ.get("SERVER_PORT", "")) == PUBLIC_PORT
+
+
+def _check_token(supplied: str):
+    """None if the token is right, else the error response.
+
+    Public requests are throttled: after AUTH_MAX_FAILS wrong tokens in
+    AUTH_WINDOW_SEC, every public token check is refused for
+    AUTH_LOCKOUT_SEC — the right token too, or the lockout would not stop
+    a guesser. A short dashboard PIN is otherwise guessable in minutes.
+    """
+    global _auth_locked_until
+    public = _is_public_request()
+    now = time.time()
+    if public:
+        with _auth_lock:
+            if now < _auth_locked_until:
+                wait = int(_auth_locked_until - now)
+                return jsonify({"error": f"too many failed attempts — locked for {wait}s"}), 429
+    if hmac.compare_digest(supplied.encode(), UPLOAD_TOKEN.encode()):
+        return None
+    if public:
+        alert = False
+        with _auth_lock:
+            _auth_fails[:] = [t for t in _auth_fails if now - t < AUTH_WINDOW_SEC]
+            _auth_fails.append(now)
+            if len(_auth_fails) >= AUTH_MAX_FAILS:
+                _auth_locked_until = now + AUTH_LOCKOUT_SEC
+                _auth_fails.clear()
+                alert = True
+        if alert:
+            threading.Thread(target=_tg, daemon=True, args=(
+                f"🔒 API locked for {AUTH_LOCKOUT_SEC // 60} min after {AUTH_MAX_FAILS} "
+                f"wrong tokens in {AUTH_WINDOW_SEC // 60} min. If that wasn't you, "
+                f"someone is guessing the dashboard PIN — change UPLOAD_TOKEN.",)).start()
+    return jsonify({"error": "unauthorized — missing or bad X-Upload-Token"}), 401
+
 
 @app.before_request
 def _enforce_upload_token():
@@ -51,9 +110,7 @@ def _enforce_upload_token():
         return None
     if not UPLOAD_TOKEN:
         return None
-    if request.headers.get("X-Upload-Token", "") != UPLOAD_TOKEN:
-        return jsonify({"error": "unauthorized — missing or bad X-Upload-Token"}), 401
-    return None
+    return _check_token(request.headers.get("X-Upload-Token", ""))
 
 
 def _require_upload_token():
@@ -62,9 +119,7 @@ def _require_upload_token():
     whether their path happens to match _WRITE_PATH_MARKERS."""
     if not UPLOAD_TOKEN:
         return None
-    if request.headers.get("X-Upload-Token", "") != UPLOAD_TOKEN:
-        return jsonify({"error": "unauthorized — missing or bad X-Upload-Token"}), 401
-    return None
+    return _check_token(request.headers.get("X-Upload-Token", ""))
 
 
 # Zerodha postback authenticity. Kite signs every postback with
@@ -93,8 +148,11 @@ def auth_verify():
         return jsonify({}), 200
     if not UPLOAD_TOKEN:
         return jsonify({"ok": True, "enforced": False})
-    pin = (request.get_json(silent=True) or {}).get("pin", "")
-    return jsonify({"ok": pin == UPLOAD_TOKEN, "enforced": True})
+    pin = str((request.get_json(silent=True) or {}).get("pin", ""))
+    err = _check_token(pin)
+    if err and err[1] == 429:
+        return err
+    return jsonify({"ok": err is None, "enforced": True})
 
 
 DATA_DIR = os.getenv("DATA_DIR", "/data")

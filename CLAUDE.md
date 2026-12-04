@@ -123,14 +123,18 @@ trade records, and cover the failure direction as well as the happy path
   exit sync. The scanner falls back to yfinance automatically — scores are
   slightly approximate because thresholds were tuned on Zerodha data.
   Reinstating costs ₹500/month.
-- **Executor port 5001 is firewalled shut** after a credential exposure.
-  Bring it back behind a Cloudflare Tunnel, not an open port, and rotate
+- **Executor port 5001 is firewalled shut** after a credential exposure,
+  and now listens on 127.0.0.1 only. It never needs exposing: the API
+  moves onto the VPS and calls it over loopback. Rotate
   `EXECUTOR_SECRET` and `KITE_API_SECRET` first — both were exposed.
 - **Railway is being retired.** The `/data` volume holds live positions,
   closed-trade history and the candidates archive; that migration needs a
   careful cutover. The runbook and VPS files are in `deploy/vps/`
-  (`README.md`). Still needed: a stable public address for the API (no
-  domain yet).
+  (`README.md`). The API will be public through **Tailscale Funnel** on
+  local port 8081; cron scripts use 8080, which is never locked out.
+- **The dashboard PIN is `UPLOAD_TOKEN`** and, once the API is on the
+  VPS, it guards real order placement. Ten wrong guesses lock the public
+  port for 15 min; keep it long anyway.
 - **Track record is 8 closed positions, −₹2,546** — all predating the
   ATR-target change, and far too few to judge. `backtest.py` replays
   published recommendations against real bars.
