@@ -153,6 +153,12 @@ SWING_SCAN_LOCK_FILE  = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_scan
 SWING_SCAN_LOG_FILE   = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_scan.log")
 SWING_SCAN_TIMEOUT_SEC = 20 * 60  # matches swing_scanner.py's stale-lock cutoff
 
+# Machine-wide lock for memory-heavy jobs (scanners, monthly screeners).
+# Unset on Railway. On the 956 MB VPS the cron wrapper (deploy/vps/run_job.sh)
+# holds it with flock(1) and this API takes the same flock(2) lock, so a
+# dashboard-triggered scan cannot start on top of a monthly screener.
+HEAVY_JOB_LOCK = os.getenv("HEAVY_JOB_LOCK", "")
+
 
 def _load_json(path: str):
     if not os.path.exists(path):
@@ -1661,6 +1667,25 @@ def _reap_swing_scan(proc):
         _tg(f"❌ Manual swing scan failed (exit {rc}).\nCheck the dashboard scan log.")
 
 
+def _try_heavy_lock():
+    """Claim HEAVY_JOB_LOCK without waiting. Returns (fd, busy).
+
+    fd is None when no lock is configured or when it is busy. A held fd
+    is handed to the child process, so the lock lasts exactly as long as
+    the scan does, with no release step that could be missed.
+    """
+    if not HEAVY_JOB_LOCK:
+        return None, False
+    import fcntl
+    fd = os.open(HEAVY_JOB_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None, True
+    return fd, False
+
+
 @app.route("/swing/scan/trigger", methods=["POST", "OPTIONS"])
 def swing_scan_trigger():
     """Kick off a swing_scanner.py run in the background. Non-blocking —
@@ -1677,6 +1702,12 @@ def swing_scan_trigger():
     age = _swing_scan_lock_age()
     if age is not None and age < SWING_SCAN_TIMEOUT_SEC:
         return jsonify({"status": "already_running", "started_seconds_ago": round(age)}), 409
+
+    heavy_fd, busy = _try_heavy_lock()
+    if busy:
+        return jsonify({"status": "busy",
+                        "error": "another heavy job (scanner or monthly screener) is "
+                                 "running on the server — try again in a few minutes"}), 409
 
     script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "swing_scanner.py")
     try:
@@ -1695,10 +1726,15 @@ def swing_scan_trigger():
             stdin=subprocess.DEVNULL,
             start_new_session=True,
             env=env,
+            pass_fds=(heavy_fd,) if heavy_fd is not None else (),
         )
         threading.Thread(target=_reap_swing_scan, args=(proc,), daemon=True).start()
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+    finally:
+        # The child holds its own copy; closing ours leaves the lock with it.
+        if heavy_fd is not None:
+            os.close(heavy_fd)
     return jsonify({"status": "started"})
 
 

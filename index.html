@@ -462,6 +462,8 @@ header{display:flex;align-items:center;justify-content:space-between;padding:18p
   </div>
 </div>
 <script>
+/* API location — the one place to change when the API moves (see deploy/vps/README.md). */
+const API='https://web-production-50eee.up.railway.app';
 const SK='ea_v3',TK='ea_tok';
 function _unlock(pe){sessionStorage.setItem(SK,'ok');sessionStorage.setItem(TK,pe);document.getElementById('pinGate').classList.add('hidden');if(typeof initApp==='function')initApp();}
 (()=>{if(sessionStorage.getItem(SK)==='ok')document.getElementById('pinGate').classList.add('hidden');})();
@@ -474,7 +476,7 @@ async function cp(){
   if(btn)btn.textContent='Verifying…';
   let ok=null,enforced=false;
   try{
-    const r=await fetch('https://web-production-50eee.up.railway.app/auth/verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:pe})});
+    const r=await fetch(`${API}/auth/verify`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:pe})});
     if(r.ok){
       const j=await r.json();
       enforced=!!j.enforced;
@@ -943,7 +945,6 @@ document.getElementById('pinInput').addEventListener('keydown',e=>{if(e.key==='E
 
 <script>
 /* ═══ CONFIG ═══ */
-const API='https://web-production-50eee.up.railway.app';
 let indPortfolio=null,indSignals=null,indFiidii=null,usPortfolio=null;
 let _iP={},_uP={},_iPD=[],_uPD=[],_iPF='1W',_uPF='1W',_iC=null,_uC=null;
 let _ss=null,_iL=false,_uL=false,_advData=null,_usAdvData=null,_indPicksData=null,_usPicksData=null;
