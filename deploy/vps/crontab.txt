@@ -1,0 +1,30 @@
+# Jobs moving from Railway to the VPS. Times are Railway's own schedules,
+# unchanged, in UTC. Append to the existing crontab with `crontab -e`;
+# do not replace it — the entry/cancel/alerter/token jobs stay as they are.
+#
+# --heavy jobs wait for one another (deploy/vps/run_job.sh), so the two
+# monthly screeners on the 3rd run back to back instead of together, and
+# neither can overlap a swing scan.
+
+# ── Monitoring ──────────────────────────────────────────────────────────
+*/10 3-20 * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh tracker.py
+0    0    * * *    /home/ubuntu/kite/deploy/vps/run_job.sh rebalancer.py
+
+# ── Signals and sentiment ───────────────────────────────────────────────
+0    17   * * *    /home/ubuntu/kite/deploy/vps/run_job.sh swing_news_sentiment.py
+0    18   * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh collector.py
+30   2    * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh news_sentiment_us.py
+0    3    * * 1    /home/ubuntu/kite/deploy/vps/run_job.sh llm_synthesiser_us.py
+
+# ── Monthly ─────────────────────────────────────────────────────────────
+0    0    1 * *    /home/ubuntu/kite/deploy/vps/run_job.sh policy_scraper.py
+0    2    1 * *    /home/ubuntu/kite/deploy/vps/run_job.sh monthly_earnings_sentiment.py
+30   2    3 * *    /home/ubuntu/kite/deploy/vps/run_job.sh --heavy screener_us.py
+0    3    3 * *    /home/ubuntu/kite/deploy/vps/run_job.sh --heavy screener.py
+
+# ── Existing swing scanners: switch to the heavy lock ───────────────────
+# Replace the current run_swing_scanner.sh / run_swing_scanner_us.sh lines
+# with these ONLY after checking those wrappers pass no extra arguments or
+# variables. Until then the scanners run unlocked, as they do today.
+# 30   17   * * 0-5  /home/ubuntu/kite/deploy/vps/run_job.sh --heavy swing_scanner.py
+# 30   22   * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh --heavy swing_scanner_us.py

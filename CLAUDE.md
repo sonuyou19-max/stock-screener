@@ -128,7 +128,9 @@ trade records, and cover the failure direction as well as the happy path
   `EXECUTOR_SECRET` and `KITE_API_SECRET` first — both were exposed.
 - **Railway is being retired.** The `/data` volume holds live positions,
   closed-trade history and the candidates archive; that migration needs a
-  careful cutover.
+  careful cutover. The runbook and VPS files are in `deploy/vps/`
+  (`README.md`). Still needed: a stable public address for the API (no
+  domain yet).
 - **Track record is 8 closed positions, −₹2,546** — all predating the
   ATR-target change, and far too few to judge. `backtest.py` replays
   published recommendations against real bars.
