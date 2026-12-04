@@ -137,6 +137,13 @@ REBALANCE_FILE        = os.path.join(os.getenv("DATA_DIR", "/data"), "rebalance_
 _rebalance_cache: dict = {}
 
 SWING_CANDIDATES_FILE = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_candidates.json")
+# Every scan overwrote the file above, so what the scanner recommended on
+# any past night was unrecoverable — which made the only honest test of
+# the strategy, replaying real published levels against what the stocks
+# then did, impossible. This keeps one dated row per scan.
+SWING_CANDIDATES_ARCHIVE = os.path.join(os.getenv("DATA_DIR", "/data"),
+                                        "swing_candidates_archive.json")
+SWING_ARCHIVE_MAX_DAYS = 400   # ~18 months of scans; the volume is 5 GB
 SWING_US_CANDIDATES_FILE = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_candidates_us.json")
 SWING_LIVE_FILE       = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_live.json")
 SWING_HISTORY_FILE    = os.path.join(os.getenv("DATA_DIR", "/data"), "swing_history.json")
@@ -1430,6 +1437,78 @@ def swing_candidates_get():
 
 
 # ── POST /swing/candidates/upload ────────────────────────────────
+def _archive_candidates(data: dict) -> bool:
+    """Keep one dated snapshot per scan, so recommendations stay testable.
+
+    Only the levels a trade is judged against are kept — ticker, score,
+    the entry limit, stop and both targets. The full candidate record
+    carries signal breakdowns and red-team prose that would bloat the
+    archive without helping replay an outcome.
+
+    A scan that runs twice in one evening replaces that date's row
+    rather than adding a second, so a manual re-run does not look like
+    two days of recommendations.
+    """
+    cands = (data or {}).get("candidates") or []
+    if not cands:
+        return False                      # a zero-candidate night is not a record
+    from datetime import datetime
+    day = str(data.get("scan_date") or data.get("date")
+              or datetime.now().strftime("%Y-%m-%d"))[:10]
+    row = {
+        "scan_date": day,
+        "regime": (data.get("market_regime") or {}).get("bullish"),
+        "candidates": [{
+            "ticker":      c.get("ticker"),
+            "score":       c.get("score"),
+            "conviction":  c.get("conviction"),
+            "sector":      c.get("sector"),
+            "current_price": c.get("current_price"),
+            "limit_price": c.get("limit_price"),
+            "stop_loss":   c.get("stop_loss"),
+            "target1":     c.get("target1"),
+            "target2":     c.get("target2"),
+            "rr_ratio":    c.get("rr_ratio"),
+        } for c in cands],
+    }
+    archive = _load_json(SWING_CANDIDATES_ARCHIVE)
+    archive = archive if isinstance(archive, list) else []
+    archive = [r for r in archive if r.get("scan_date") != day]
+    archive.append(row)
+    archive.sort(key=lambda r: r.get("scan_date", ""))
+    if len(archive) > SWING_ARCHIVE_MAX_DAYS:
+        archive = archive[-SWING_ARCHIVE_MAX_DAYS:]
+    return bool(_save_json(SWING_CANDIDATES_ARCHIVE, archive))
+
+
+@app.route("/swing/candidates/archive", methods=["GET", "OPTIONS"])
+def swing_candidates_archive_get():
+    """Past scans, newest first. ?days=N or ?since=YYYY-MM-DD to narrow.
+
+    Feeds backtest.py — the levels here were published before the bars
+    that judge them existed, so a replay has no look-ahead.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 200
+    archive = _load_json(SWING_CANDIDATES_ARCHIVE)
+    archive = archive if isinstance(archive, list) else []
+    since = request.args.get("since", "")
+    if since:
+        archive = [r for r in archive if r.get("scan_date", "") >= since]
+    try:
+        days = int(request.args.get("days", 0))
+    except ValueError:
+        days = 0
+    if days > 0:
+        archive = archive[-days:]
+    return jsonify(_sanitise({
+        "scans": list(reversed(archive)),
+        "count": len(archive),
+        "oldest": archive[0]["scan_date"] if archive else None,
+        "newest": archive[-1]["scan_date"] if archive else None,
+    }))
+
+
 @app.route("/swing/candidates/upload", methods=["POST", "OPTIONS"])
 def swing_candidates_upload():
     """swing_scanner.py posts today's candidates here."""
@@ -1449,7 +1528,9 @@ def swing_candidates_upload():
             return jsonify({"error": f"disk write failed: {_last_save_error}",
                             "candidates_received": count}), 507
         _swing_candidates_cache = data
-        return jsonify({"status": "ok", "candidates": count})
+        archived = _archive_candidates(data)
+        return jsonify({"status": "ok", "candidates": count,
+                        "archived": archived})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
