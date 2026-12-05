@@ -15,12 +15,10 @@ Files here:
 | `crontab.txt` | the 10 Railway schedules, as VPS cron lines |
 | `verify_migration.py` | diffs every data endpoint between old and new API |
 
-Two bugs disappear once everything shares one disk:
-- `us-llm-synth` read `us_news_signals.json` from its own volume, while
-  `us-news-scanner` wrote it to a different one. The weekly US synthesis
-  has had no news section.
-- `swing-news-sentiment` has no volume, so `swing_sentiment_history.json`
-  was thrown away after every run.
+One bug disappears once everything shares one disk: `us-llm-synth`
+read `us_news_signals.json` from its own volume, while `us-news-scanner`
+wrote it to a different one, so the weekly US synthesis has had no news
+section. On the VPS both use `~/kite/data`.
 
 Pick a quiet window. On a **Saturday between 02:00 and 16:00 UTC** no
 scheduled job writes to the API (only `token_refresh.py` runs, at 03:15).
@@ -50,11 +48,11 @@ grep -E '^(DATA_DIR|TZ|API_URL)=' ~/kite/.env
 - **DATA_DIR**: if it is unset, the existing VPS scripts currently write
   wherever their default points. Setting it moves them. Check what is in
   `~/kite` and any `DATA_DIR` default they use before adding it.
-- **TZ**: six Railway services have a `TZ` variable. Read its value in
-  Railway → service → Variables. Do not add it to `.env` if it isn't
-  already there, because that would change every VPS job. Instead, put it
-  in front of only those crontab lines that had it, e.g.
-  `TZ=Asia/Kolkata`, before the wrapper path.
+- **TZ**: leave it out of `.env`. The existing VPS jobs run and
+  write in UTC. Railway's API ran in Indian time (`TZ=Asia/Kolkata`), so
+  `equity-api.service` sets it for the API alone, and `crontab.txt` sets
+  it on the five moved jobs whose Railway service had it. In the trial
+  run without it, `/portfolio/swap` stamped UTC times labelled "IST".
 - **Variables Railway had that the VPS may lack**: `ANTHROPIC_API_KEY`,
   `BUDGET`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `UPLOAD_TOKEN`.
   `UPLOAD_TOKEN` must equal the one the dashboard PIN unlocks.
