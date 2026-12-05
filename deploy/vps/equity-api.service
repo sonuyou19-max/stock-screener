@@ -19,6 +19,10 @@ WorkingDirectory=/home/ubuntu/kite
 # .env is shell syntax (quoted values) — load it with bash like the cron
 # wrappers do; systemd's EnvironmentFile would mis-read the quoting.
 ExecStart=/bin/bash -c 'set -a; source ./.env; set +a; exec venv/bin/gunicorn api:app -c gunicorn.conf.py'
+# Railway's API ran with TZ=Asia/Kolkata and stamps times as "IST"
+# (e.g. /portfolio/swap "generated"). Set it here, not in .env: the
+# existing VPS crons are scheduled and written in UTC.
+Environment=TZ=Asia/Kolkata
 Restart=always
 RestartSec=5
 # If memory runs out, the kernel should kill the API (it restarts in 5 s)

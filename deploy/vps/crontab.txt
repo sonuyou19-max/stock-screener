@@ -5,6 +5,13 @@
 # --heavy jobs wait for one another (deploy/vps/run_job.sh), so the two
 # monthly screeners on the 3rd run back to back instead of together, and
 # neither can overlap a swing scan.
+#
+# TZ=Asia/Kolkata is on exactly the jobs whose Railway service had a TZ
+# variable (fii-collector, us-news-scanner, us-llm-synth, monthly-screener-
+# India, policy-scraper), so they label dates and times as they did there.
+# The value is inferred from the web service, which stamps IST correctly;
+# check it in Railway → each of those services → Variables. The schedule
+# itself stays UTC: cron reads the time fields, not TZ.
 
 # ── Monitoring ──────────────────────────────────────────────────────────
 */10 3-20 * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh tracker.py
@@ -12,15 +19,15 @@
 
 # ── Signals and sentiment ───────────────────────────────────────────────
 0    17   * * *    /home/ubuntu/kite/deploy/vps/run_job.sh swing_news_sentiment.py
-0    18   * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh collector.py
-30   2    * * 1-5  /home/ubuntu/kite/deploy/vps/run_job.sh news_sentiment_us.py
-0    3    * * 1    /home/ubuntu/kite/deploy/vps/run_job.sh llm_synthesiser_us.py
+0    18   * * 1-5  TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh collector.py
+30   2    * * 1-5  TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh news_sentiment_us.py
+0    3    * * 1    TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh llm_synthesiser_us.py
 
 # ── Monthly ─────────────────────────────────────────────────────────────
-0    0    1 * *    /home/ubuntu/kite/deploy/vps/run_job.sh policy_scraper.py
+0    0    1 * *    TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh policy_scraper.py
 0    2    1 * *    /home/ubuntu/kite/deploy/vps/run_job.sh monthly_earnings_sentiment.py
 30   2    3 * *    /home/ubuntu/kite/deploy/vps/run_job.sh --heavy screener_us.py
-0    3    3 * *    /home/ubuntu/kite/deploy/vps/run_job.sh --heavy screener.py
+0    3    3 * *    TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh --heavy screener.py
 
 # ── Existing swing scanners: switch to the heavy lock ───────────────────
 # Replace the current run_swing_scanner.sh / run_swing_scanner_us.sh lines
