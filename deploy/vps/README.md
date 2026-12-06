@@ -92,7 +92,12 @@ protections are in place:
 
 ## 2. Copy the data
 
-Pause the Railway cron services first, so nothing writes mid-copy. On the
+Pause the Railway cron services first, so nothing writes mid-copy.
+Changing a service's start command (or any deploy setting) only takes
+effect on a **new** deployment, from a push to `main` or the dashboard's
+Deploy button. **Redeploy reuses the previous deployment's settings**:
+on cutover day all ten crons were "paused" that way, and the first to
+come due ran in full. Check the next run's log prints "paused" before relying on it. On the
 VPS, also comment out the swing scanner lines in the crontab.
 
 On any machine with the Railway CLI linked to the project:
@@ -169,7 +174,16 @@ Then rename the machine to something that won't change, e.g. `sudo tailscale set
 ## 5. Cut over
 
 1. VPS `.env`: `API_URL='http://127.0.0.1:8080'`. Local scripts never
-   depend on the tunnel.
+   depend on the tunnel. **The older `run_*.sh` wrappers override it**
+   with `export API_URL=https://web-production-…`, which `.env` can't
+   win against. Remove those lines, or those jobs keep reading and
+   writing Railway's copy:
+
+   ```bash
+   cd ~/kite && mkdir -p ~/wrappers.bak && cp run_*.sh ~/wrappers.bak/
+   sed -i '/^export API_URL=https:\/\/web-production-50eee\.up\.railway\.app/d' run_*.sh
+   grep -l railway run_*.sh          # must print nothing
+   ```
 2. `index.html`: change the one `const API=` line at the top of the first
    `<script>` to the Funnel URL, then redeploy Pages.
 3. Open the dashboard, unlock with the PIN, and check positions, history

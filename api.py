@@ -240,6 +240,13 @@ def _close_key(rec: dict) -> tuple:
     )
 
 
+def _close_date(rec: dict) -> str:
+    """Exit date for sorting history, newest first. "Mark Exited" wrote
+    exit_date only, so sorting on sell_date alone sank those trades to the
+    bottom of the list whatever their date."""
+    return str(rec.get("sell_date") or rec.get("exit_date") or "")
+
+
 def _is_duplicate_close(history: list, rec: dict) -> bool:
     """True when this closed trade is already recorded.
 
@@ -1060,7 +1067,7 @@ def portfolio_history_upload():
                             "note": "already recorded — not appended"})
 
         _history_cache.append(rec)
-        _history_cache.sort(key=lambda r: r.get("sell_date", ""), reverse=True)
+        _history_cache.sort(key=_close_date, reverse=True)
         _save_json(HISTORY_FILE, _history_cache)
         return jsonify({"ok": True, "total": len(_history_cache)})
     except Exception as e:
@@ -1441,7 +1448,7 @@ def us_portfolio_history_upload():
                             "note": "already recorded — not appended"})
 
         _us_history_cache.append(rec)
-        _us_history_cache.sort(key=lambda r: r.get("sell_date", ""), reverse=True)
+        _us_history_cache.sort(key=_close_date, reverse=True)
         _save_json(US_HISTORY_FILE, _us_history_cache)
         return jsonify({"ok": True, "total": len(_us_history_cache)})
     except Exception as e:

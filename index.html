@@ -1574,6 +1574,21 @@ function toggleClosed(id,caretId){
   el.style.display=opening?'':'none';
   if(caret)caret.textContent=opening?'▾':'▸';
 }
+/* A closed-trade record, whichever way it was written. The swap flow
+   saves shares/buy_date/sell_date/realised_pnl_inr; "Mark Exited" saved
+   entry_date/exit_date, no shares, and (US) realised_pnl_usd, so those
+   trades showed "0 sh", "— → —" and, for US, $0. Records written before
+   the fix have no shares: derive them from P&L and prices, marked "≈". */
+function _closedView(t){
+  const pnl=Number(t.realised_pnl_inr??t.realised_pnl_usd??0)||0;
+  let shares=t.shares?String(t.shares):'0';
+  if(!t.shares){
+    const diff=(Number(t.sell_price)||0)-(Number(t.buy_price)||0);
+    if(diff&&pnl)shares='≈'+Math.round(Math.abs(pnl/diff));
+  }
+  const reason=t.reason||(t.exit_reason==='MANUAL_EXIT'?'Manual exit':(t.exit_reason||''));
+  return{pnl,shares,buyDate:t.buy_date||t.entry_date||'',sellDate:t.sell_date||t.exit_date||'',reason};
+}
 async function loadClosed(mkt){
   const ep=mkt==='ind'?'/portfolio/history':'/us/portfolio/history';
   const cId=mkt==='ind'?'indClosed':'usClosed';
@@ -1581,15 +1596,15 @@ async function loadClosed(mkt){
   const el=document.getElementById(cId);
   const data=await fd(ep);const trades=data?.trades||[];
   if(!trades.length){el.innerHTML=`<div class="empty">No closed positions yet.</div>`;return;}
-  const tp=trades.reduce((s,t)=>s+(t.realised_pnl_inr||0),0);
-  const w=trades.filter(t=>t.realised_pnl_inr>0).length;
+  const tp=trades.reduce((s,t)=>s+_closedView(t).pnl,0);
+  const w=trades.filter(t=>_closedView(t).pnl>0).length;
   const wr=trades.length?Math.round(w/trades.length*100):0;
   el.innerHTML=`<div class="cs-summary">
     <div><div class="cs-lbl">Total Realised P&L</div><div class="cs-val ${tp>=0?'up':'down'}">${tp>=0?'+':''}${cur}${Math.abs(tp).toLocaleString('en-IN',{maximumFractionDigits:0})}</div></div>
     <div style="text-align:right"><div class="cs-lbl">Win Rate</div><div class="cs-val" style="color:var(--text)">${wr}%</div><div style="font-size:10px;color:var(--text3)">${w}/${trades.length} trades</div></div>
   </div>
-  ${trades.map(t=>{const p=t.realised_pnl_inr||0,s=p>=0?'+':'',c=p>=0?'up':'down';return`<div class="cc">
-    <div><div class="cc-tkr">${(t.ticker||'').replace('.NS','')}</div><div class="cc-name">${t.name||''}</div><div class="cc-dates">${cur}${(t.buy_price||0).toFixed(2)} → ${cur}${(t.sell_price||0).toFixed(2)} · ${t.shares||0} sh</div><div class="cc-dates">${t.buy_date||'—'} → ${t.sell_date||'—'}</div>${t.reason?`<div class="cc-reason">${t.reason}</div>`:''}</div>
+  ${trades.map(t=>{const v=_closedView(t),p=v.pnl,s=p>=0?'+':'',c=p>=0?'up':'down';return`<div class="cc">
+    <div><div class="cc-tkr">${(t.ticker||'').replace('.NS','')}</div><div class="cc-name">${t.name||''}</div><div class="cc-dates">${cur}${(t.buy_price||0).toFixed(2)} → ${cur}${(t.sell_price||0).toFixed(2)} · ${v.shares} sh</div><div class="cc-dates">${v.buyDate||'—'} → ${v.sellDate||'—'}</div>${v.reason?`<div class="cc-reason">${v.reason}</div>`:''}</div>
     <div><div class="cc-pnl ${c}">${s}${cur}${Math.abs(p).toLocaleString('en-IN',{maximumFractionDigits:0})}</div><div class="cc-pct">${s}${(t.realised_pnl_pct||0).toFixed(2)}%</div></div>
   </div>`;}).join('')}`;
 }
@@ -2019,15 +2034,19 @@ async function _exSubmit(){
   try{
     if(mkt==='ind'){
       await fetch(`${API}/portfolio/history/upload`,{method:'POST',headers:_postHeaders(),
-        body:JSON.stringify({ticker,name:sd.name||ticker.replace('.NS',''),buy_price:bp,sell_price:sp,
-          entry_date:sd.buy_date||'',exit_date:today,realised_pnl_inr:pnl,realised_pnl_pct:pct,exit_reason:'MANUAL_EXIT',market:'IND'})});
+        body:JSON.stringify({ticker,name:sd.name||ticker.replace('.NS',''),buy_price:bp,sell_price:sp,shares,
+          buy_date:sd.buy_date||'',sell_date:today,entry_date:sd.buy_date||'',exit_date:today,
+          realised_pnl_inr:pnl,realised_pnl_pct:pct,reason:'Manual exit',exit_reason:'MANUAL_EXIT',market:'IND'})});
       const r=await fetch(`${API}/portfolio/live/remove`,{method:'POST',headers:_postHeaders(),body:JSON.stringify({ticker})});
       if(!r.ok){_hideSpinner();alert('⚠️ Failed ('+r.status+'). Check your session.');return;}
       _iL=false;await loadIndia();
     }else if(mkt==='us'){
       await fetch(`${API}/us/portfolio/history/upload`,{method:'POST',headers:_postHeaders(),
-        body:JSON.stringify({ticker,name:sd.name||ticker,buy_price:bp,sell_price:sp,
-          entry_date:sd.buy_date||'',exit_date:today,realised_pnl_usd:pnl,realised_pnl_pct:pct,exit_reason:'MANUAL_EXIT',market:'US'})});
+        body:JSON.stringify({ticker,name:sd.name||ticker,buy_price:bp,sell_price:sp,shares,
+          buy_date:sd.buy_date||'',sell_date:today,entry_date:sd.buy_date||'',exit_date:today,
+          /* the US swap flow and the history page both use realised_pnl_inr
+             for dollars too; realised_pnl_usd alone showed as $0 */
+          realised_pnl_inr:pnl,realised_pnl_usd:pnl,realised_pnl_pct:pct,reason:'Manual exit',exit_reason:'MANUAL_EXIT',market:'US'})});
       const r=await fetch(`${API}/us/portfolio/live/remove`,{method:'POST',headers:_postHeaders(),body:JSON.stringify({ticker})});
       if(!r.ok){_hideSpinner();alert('⚠️ Failed ('+r.status+'). Check your session.');return;}
       _uL=false;await loadUS();
@@ -3855,7 +3874,7 @@ function renderSwingCandidates(){
       </div>
 
       <div class="sc-actions">
-        ${_swQueue[c.ticker]
+        ${['queued','order_placed'].includes(_swQueue[c.ticker]?.status)
           ? `<span style="font-size:11px;font-weight:600;color:var(--green);padding:0 4px">✓ ${_swQueue[c.ticker].quantity}sh queued</span><button class="sc-act-btn" style="background:#fee2e2;color:#991b1b;border-color:#fca5a5;font-size:11px" onclick="dequeueSwingTrade('${c.ticker}')">Remove</button>`
           : `<button class="sc-act-btn" style="background:transparent;border:1.5px solid var(--green);color:var(--green)" onclick="queueSwingTrade('${c.ticker}')">Queue 9AM</button>`
         }
