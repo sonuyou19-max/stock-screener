@@ -1269,25 +1269,65 @@ def analyse_stock(ticker: str, fii_data: list, sentiment_signals: dict,
 # ─────────────────────────────────────────────
 
 
-def fetch_sentiment_signals() -> dict:
+SENTIMENT_MAX_AGE_DAYS = 1   # the sentiment job runs daily at 17:00 UTC, 30 min before the scan
+
+
+def _sentiment_age_days(data: dict) -> Optional[int]:
+    """Days since a sentiment file was produced, or None if it carries no date."""
+    raw = str((data or {}).get("scan_date") or (data or {}).get("generated_at") or "")[:10]
+    try:
+        made = datetime.strptime(raw, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    # generated_at is an IST date and can be a day ahead of the UTC date.
+    return max(0, (date.today() - made).days)
+
+
+def _flatten_signals(sector_signals: dict) -> dict:
+    out = {}
+    for sector, val in (sector_signals or {}).items():
+        if isinstance(val, dict):
+            out[sector] = val.get("signal", "neutral")
+        elif isinstance(val, str):
+            out[sector] = val
+    return out
+
+
+def fetch_sentiment_signals(alert: bool = True) -> dict:
     """
     Fetch per-sector swing sentiment signals.
     Priority:
       1. swing_news_sentiment.json (from swing_news_sentiment.py) — direct file read
       2. /signals API endpoint — fallback if file not available
     Returns {sector_name: signal_string} e.g. {"Healthcare": "positive", ...}
+
+    Only signals at most SENTIMENT_MAX_AGE_DAYS old are used. The file read
+    used to have no date check, so when the 17:00 sentiment job failed the
+    scan silently scored on whatever file was left behind, however old.
+    Stale or missing sentiment now scores every sector neutral (strength
+    50, no hard exclude) and, when alert is set, says so on Telegram.
     """
+    stale = []   # "where (age)" for each source that had signals but was too old
+
+    def _accept(where: str, data: dict, signals: dict) -> bool:
+        if not signals:
+            return False
+        age = _sentiment_age_days(data)
+        if age is None or age > SENTIMENT_MAX_AGE_DAYS:
+            stale.append(f"{where} ({'undated' if age is None else f'{age} days old'})")
+            print(f"  ⚠️  Sentiment from {where} is "
+                  f"{'undated' if age is None else f'{age} days old'} — not used")
+            return False
+        return True
+
     # ── Priority 1: local file ────────────────────────────────
     local_file = os.path.join(DATA_DIR, "swing_news_sentiment.json")
     if os.path.exists(local_file):
         try:
             with open(local_file) as f:
                 data = json.load(f)
-            raw = data.get("signals", {})
-            # Flatten to {sector: signal_string}
-            signals = {k: v["signal"] if isinstance(v, dict) else v
-                       for k, v in raw.items()}
-            if signals:
+            signals = _flatten_signals(data.get("signals", {}))
+            if _accept("local file", data, signals):
                 print(f"  ✅ Sentiment loaded from file ({len(signals)} sectors)")
                 return signals
         except Exception as e:
@@ -1307,14 +1347,8 @@ def fetch_sentiment_signals() -> dict:
         if swing_raw:
             # Handle both direct and payload-wrapped formats
             inner = swing_raw.get("payload", swing_raw)
-            sector_signals = inner.get("signals", {})
-            signals = {}
-            for sector, val in sector_signals.items():
-                if isinstance(val, dict):
-                    signals[sector] = val.get("signal", "neutral")
-                elif isinstance(val, str):
-                    signals[sector] = val
-            if signals:
+            signals = _flatten_signals(inner.get("signals", {}))
+            if _accept("API", inner, signals):
                 print(f"  ✅ Swing sentiment loaded from API ({len(signals)} sectors)")
                 return signals
 
@@ -1322,24 +1356,26 @@ def fetch_sentiment_signals() -> dict:
         news = data.get("news_signals", {})
         if isinstance(news, dict):
             inner = news.get("payload", news)
-            sector_signals = inner.get("signals", {})
-            signals = {}
-            for k, v in sector_signals.items():
-                if isinstance(v, dict):
-                    signals[k] = v.get("signal", "neutral")
-                elif isinstance(v, str):
-                    signals[k] = v
-            if signals:
+            signals = _flatten_signals(inner.get("signals", {}))
+            if _accept("long-term news signals", inner, signals):
                 print(f"  ⚠️  Swing sentiment not found — using long-term signals "
                       f"({len(signals)} buckets, partial coverage)")
                 return signals
-
-        print("  ⚠️  No sentiment signals available — sentiment check skipped")
-        return {}
-
     except Exception as e:
         print(f"  ⚠️  Could not fetch sentiment signals: {e}")
-        return {}
+
+    why = ("only stale sentiment found: " + "; ".join(stale)) if stale \
+        else "no sentiment signals found"
+    print(f"  ⚠️  {why} — every sector scored neutral")
+    if alert:
+        _scanner_tg(
+            "⚠️ <b>Swing scan: sector sentiment not fresh</b>\n"
+            f"{why}.\n"
+            "Tonight every sector is scored neutral and no sector is excluded. "
+            "Check that swing_news_sentiment.py ran at 17:00 UTC "
+            "(logs/swing_news_sentiment.log on the VPS)."
+        )
+    return {}
 
 
 def fetch_fii_data() -> list:
@@ -1481,7 +1517,7 @@ def _run_scan_impl(test_mode: bool = False, single_ticker: str = None) -> list:
 
     # ── Step 3: Fetch sentiment signals once ──────────────────
     print("  Fetching sentiment signals...")
-    sentiment_signals = fetch_sentiment_signals()
+    sentiment_signals = fetch_sentiment_signals(alert=not (test_mode or single_ticker))
     if sentiment_signals:
         for bkt, sent in sentiment_signals.items():
             excl = " ← 🚫 HARD EXCLUDE for this bucket's stocks" if sent == "negative" else ""

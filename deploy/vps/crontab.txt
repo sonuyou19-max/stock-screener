@@ -19,6 +19,12 @@
 
 # ── Signals and sentiment ───────────────────────────────────────────────
 0    17   * * *    /home/ubuntu/kite/deploy/vps/run_job.sh swing_news_sentiment.py
+# FII/DII twice: 16:30 so tonight's 17:30 swing scan scores on today's
+# flows (Railway ran it only at 18:00, after the scan, so every scan used
+# the previous day's), and 18:00 again in case NSE published late. NSE
+# records carry their own date, so the second run adds nothing if the
+# first already got today's.
+30   16   * * 1-5  TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh collector.py
 0    18   * * 1-5  TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh collector.py
 30   2    * * 1-5  TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh news_sentiment_us.py
 0    3    * * 1    TZ=Asia/Kolkata /home/ubuntu/kite/deploy/vps/run_job.sh llm_synthesiser_us.py

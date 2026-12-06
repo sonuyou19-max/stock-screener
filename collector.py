@@ -4,8 +4,8 @@ FII/DII Daily Data Collector
 Fetches today's FII and DII net buy/sell figures from NSE
 and appends them to fiidii_history.json.
 
-Scheduled on Railway: every weekday at 4:00 PM IST
-(after NSE publishes the day's data — usually by 3:45 PM)
+Scheduled on the VPS: weekdays 16:30 and 18:00 UTC (22:00 and 23:30 IST),
+the first before the 17:30 UTC swing scan (deploy/vps/crontab.txt).
 
 The history file is kept to last 90 trading days maximum.
 The screener reads from this file for its 10-day rolling signal.
