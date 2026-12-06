@@ -16,16 +16,28 @@ position records deserve a test before they ship.
 ## Where things run
 
 - **Oracle VPS** (`ubuntu@kite-vnci`, `~/kite`) — Always Free `E2.1.Micro`:
-  **956 MB RAM**, 2 vCPU, 2 GB swap. Runs `kite_executor.py` (Flask, port
-  5001) plus most crons. Memory is the binding constraint here; the swing
-  scanner was being OOM-killed before swap was added.
-- **Railway** — `api.py` behind gunicorn, plus ~10 cron services.
-  **Being retired.**
+  **956 MB RAM**, 2 vCPU, 2 GB swap. Runs everything:
+  - `kite_executor.py` (Flask, `127.0.0.1:5001`, `kite-executor.service`)
+  - `api.py` under gunicorn (`equity-api.service`), on `127.0.0.1:8080`
+    for cron scripts and `127.0.0.1:8081` for the public
+  - every cron job
+
+  Memory is the binding constraint; the swing scanner was being
+  OOM-killed before swap was added. With the API on the box, the nightly
+  scan still left ~350 MB free and used ~150 MB of swap.
+- **Tailscale Funnel** — makes the API public at
+  `https://kite-vnci.tail3f6ec0.ts.net`, forwarding to port 8081. No
+  domain and no open inbound port.
 - **Cloudflare Pages** — `index.html`, the dashboard. Calls the API from
   the browser, so the API must stay publicly reachable.
 
-`index.html` has the API URL hardcoded; it must be updated and Pages
-redeployed if the API moves.
+`index.html` has the API URL hardcoded (`const API=`, the Funnel URL);
+it must be updated and Pages redeployed if the API moves.
+
+Railway ran the API and 10 crons until Dec 2026. It is deleted and
+billing is cancelled. The runbook for the move is `deploy/vps/README.md`.
+A final copy of Railway's `/data` is `~/railway_final_backup.tgz.b64` on
+the VPS, with a second copy on the owner's laptop.
 
 ## Key scripts
 
@@ -60,10 +72,17 @@ redeployed if the API moves.
 30 22  * * 1-5  run_swing_scanner_us.sh
 ```
 
-Every job goes through a `run_*.sh` wrapper that does
+plus the ten jobs moved from Railway, listed in `deploy/vps/crontab.txt`
+(tracker, rebalancer, sentiment, FII collector, US news and synthesis,
+policy scraper, and the monthly screeners on the 3rd).
+
+Every job goes through a wrapper that does
 `set -a; source ~/kite/.env; set +a` and then calls
-`venv/bin/python`. **Bare `python3` is the system interpreter and lacks
-the dependencies** — a manual run must use the wrapper or the venv.
+`venv/bin/python`. The older jobs use their own `run_*.sh`; the moved
+ones use `deploy/vps/run_job.sh`, which logs to `~/kite/logs/`, alerts
+Telegram on failure, and with `--heavy` holds a lock so two scanners
+never run at once. **Bare `python3` is the system interpreter and lacks
+the dependencies** — a manual run must use a wrapper or the venv.
 
 ## Swing trading rules
 
@@ -104,6 +123,10 @@ rejected the highest-scoring setups for being volatile.
 - **`swing_candidates.json` is overwritten nightly.** Past
   recommendations survive only in `swing_candidates_archive.json` (added
   Dec 2026) and in Telegram history before that.
+- **A wrapper that `export`s a variable beats `.env`.** Nine `run_*.sh`
+  exported `API_URL` pointing at Railway, so after the move the swing
+  scanner and AI jobs kept writing there while `.env` said localhost.
+  Keep settings in `.env` only.
 - **Zerodha blocks scripted login.** `token_refresh.py` drives
   undocumented endpoints and Zerodha's position is that the daily login
   must be manual.
@@ -123,18 +146,18 @@ trade records, and cover the failure direction as well as the happy path
   exit sync. The scanner falls back to yfinance automatically — scores are
   slightly approximate because thresholds were tuned on Zerodha data.
   Reinstating costs ₹500/month.
+  Before reinstating: rotate `EXECUTOR_SECRET` and `KITE_API_SECRET`
+  (both were exposed), and set the redirect and postback URLs in the
+  Zerodha developer console to `https://kite-vnci.tail3f6ec0.ts.net/kite/callback`
+  and `/kite/postback`; they still name the deleted Railway domain.
 - **Executor port 5001 is firewalled shut** after a credential exposure,
-  and now listens on 127.0.0.1 only. It never needs exposing: the API
-  moves onto the VPS and calls it over loopback. Rotate
-  `EXECUTOR_SECRET` and `KITE_API_SECRET` first — both were exposed.
-- **Railway is being retired.** The `/data` volume holds live positions,
-  closed-trade history and the candidates archive; that migration needs a
-  careful cutover. The runbook and VPS files are in `deploy/vps/`
-  (`README.md`). The API will be public through **Tailscale Funnel** on
-  local port 8081; cron scripts use 8080, which is never locked out.
-- **The dashboard PIN is `UPLOAD_TOKEN`** and, once the API is on the
-  VPS, it guards real order placement. Ten wrong guesses lock the public
-  port for 15 min; keep it long anyway.
+  and listens on 127.0.0.1 only. It never needs exposing: the API calls
+  it over loopback.
+- **The dashboard PIN is `UPLOAD_TOKEN`**, and it guards real order
+  placement. Ten wrong guesses on the public port (8081) lock it for
+  15 min; cron scripts use 8080, which is never locked. Keep it long anyway.
+- **Pending:** a VPS reboot for a kernel update, and a first look at the
+  monthly jobs on the VPS (1 and 3 Jan).
 - **Track record is 8 closed positions, −₹2,546** — all predating the
   ATR-target change, and far too few to judge. `backtest.py` replays
   published recommendations against real bars.
