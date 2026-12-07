@@ -11,6 +11,7 @@ before the bars existed, so there is no look-ahead and nothing to tune.
 Usage:
   python backtest.py recs.csv            # evaluate a file of recommendations
   python backtest.py recs.csv --verbose  # print the day-by-day walk
+  python backtest.py ~/kite/data/swing_pool/*.csv   # several files at once
 
 recs.csv — one recommendation per line, header required:
   ticker,scan_date,limit_price,stop_loss,target1,target2
@@ -22,6 +23,13 @@ session, which is what the 9:15 cron does.
 Building recs.csv: log_to_recs.py reads the scanner's cron log
 (~/kite/swing_scan.log, every nightly scan since June 2026, all
 candidates); telegram_to_recs.py reads a Telegram export (top 5 only).
+
+The scanner also saves, each night, every stock that cleared the hard
+gates (DATA_DIR/swing_pool/<date>.csv, from Dec 2026), with a `picked`
+column and the `stage` where it dropped out. Replaying those files adds a
+"By pool group" table: did the published top 10 beat everything else
+that was eligible the same nights? If not, the score adds nothing beyond
+the gates.
 Recommendations whose 10 sessions aren't over yet are reported OPEN and
 left out of the totals.
 """
@@ -179,6 +187,19 @@ def score_band(r: dict) -> str:
     return label
 
 
+POOL_ORDER = ["published", "passed, not top", "below_floor", "low_rr",
+              "stop_too_wide", "earnings"]
+
+
+def pool_group(r: dict) -> str:
+    """For swing_pool rows: 'published' if the stock was in that night's
+    list, else the stage where it dropped out. '' for other inputs."""
+    if str(r.get("picked", "")) == "1":
+        return "published"
+    stage = r.get("stage") or ""
+    return "passed, not top" if stage == "passed" else stage
+
+
 def summarise(results: list) -> str:
     traded = [r for r in results if r.get("r_multiple") is not None]
     still_open = [r for r in results if r.get("outcome") == "OPEN"]
@@ -255,6 +276,7 @@ def summarise(results: list) -> str:
     _group("score", score_band, ["<62"] + [n for _, n in SCORE_BANDS])
     _group("conviction", lambda r: r.get("conviction"))
     _group("market regime", lambda r: r.get("regime"))
+    _group("pool group", pool_group, POOL_ORDER)
 
     by = {}
     for r in traded:
@@ -282,9 +304,13 @@ def summarise(results: list) -> str:
     return "\n".join(out)
 
 
-def main(path: str, verbose=False):
-    with open(path) as f:
-        recs = [dict(r) for r in csv.DictReader(f)]
+def main(paths, verbose=False):
+    if isinstance(paths, str):
+        paths = [paths]
+    recs = []
+    for path in paths:
+        with open(path) as f:
+            recs += [dict(r) for r in csv.DictReader(f)]
     if not recs:
         print("No rows in that file."); return
 
@@ -341,4 +367,5 @@ def main(path: str, verbose=False):
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__); sys.exit(1)
-    main(sys.argv[1], verbose="--verbose" in sys.argv)
+    main([a for a in sys.argv[1:] if not a.startswith("--")],
+         verbose="--verbose" in sys.argv)

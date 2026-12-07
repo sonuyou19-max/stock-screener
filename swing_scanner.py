@@ -76,6 +76,7 @@ _UPLOAD_AUTH = {"X-Upload-Token": _os_tok.environ["UPLOAD_TOKEN"]} if _os_tok.ge
 
 import pandas as pd
 import numpy as np
+import csv
 import json
 import os
 import time
@@ -97,6 +98,9 @@ IST             = ZoneInfo("Asia/Kolkata")
 DATA_DIR        = os.getenv("DATA_DIR", "/data")
 API_URL         = os.getenv("API_URL", "https://web-production-50eee.up.railway.app").rstrip("/")
 CANDIDATES_FILE = os.path.join(DATA_DIR, "swing_candidates.json")
+# Every stock that cleared the hard gates on a night, scored or not —
+# the comparison group for the published top 10 (see save_pool()).
+POOL_DIR        = os.path.join(DATA_DIR, "swing_pool")
 
 # Oracle VPS — used for Zerodha OHLCV (more accurate NSE data than yfinance)
 VPS_URL    = os.getenv("ORACLE_VPS_URL", "")
@@ -928,6 +932,10 @@ def compute_swing_levels(hist: pd.DataFrame, buy_price: float) -> dict:
 # log instead of needing a code read.
 _REJECTS: dict = {}
 _NEAR_MISSES: list = []
+# One row per stock that cleared liquidity, the hard gates and the
+# sentiment exclusion — whatever its score. Saved nightly so backtest.py
+# can ask whether the top 10 beat everything else that was eligible.
+_POOL: list = []
 
 # Gate messages carry the value that failed — "price ₹30 < ₹50 floor",
 # "12.1% above 20-DMA". Counting the raw string makes one bucket per
@@ -953,6 +961,7 @@ def _reject(reason: str):
 def _reset_scan_diagnostics():
     _REJECTS.clear()
     _NEAR_MISSES.clear()
+    _POOL.clear()
 
 
 def analyse_stock(ticker: str, fii_data: list, sentiment_signals: dict,
@@ -1135,15 +1144,49 @@ def analyse_stock(ticker: str, fii_data: list, sentiment_signals: dict,
     for sig in signals.values():
         sig["contribution"] = round(sig["strength"] * sig["weight"], 1)
 
+    # Every eligible stock goes in the pool with the levels it would have
+    # been given, so the published picks can be compared with the rest.
+    # The earnings check runs for all of them: Oct-Nov is results season,
+    # and a pool full of earnings gambles would make the picks look good
+    # for the wrong reason. Never lets the pool break the scan.
+    pool_row = None
+    try:
+        lv = compute_swing_levels(hist, curr)
+        pool_row = {
+            "ticker":      ticker,
+            "score":       round(score, 1),
+            "scan_price":  round(curr, 2),
+            "limit_price": round(curr * (1 + MAX_CHASE_PCT), 2),
+            "stop_loss":   lv["stop_loss"],
+            "target1":     lv["target1"],
+            "target2":     lv["target2"],
+            "stop_pct":    lv["stop_pct"],
+            "rr_ratio":    lv["rr_ratio"],
+            "sector":      sector_raw,
+            "universe":    slice_name,
+            "earnings":    earnings_within_blackout(ticker) or "",
+            "stage":       "passed",
+        }
+        _POOL.append(pool_row)
+    except Exception as e:
+        print(f"  ⚠️  {ticker}: pool record skipped ({e})")
+
+    def _stage(name):
+        if pool_row is not None:
+            pool_row["stage"] = name
+
     if score < min_composite:
         _reject(f"score below floor ({min_composite:.0f})")
         _NEAR_MISSES.append((round(score, 1), ticker))
+        _stage("below_floor")
         return None
 
     # Earnings blackout — don't hold a 10-day swing through quarterly results
-    earnings_date = earnings_within_blackout(ticker)
+    earnings_date = (pool_row["earnings"] if pool_row is not None
+                     else earnings_within_blackout(ticker))
     if earnings_date:
         _reject("earnings blackout")
+        _stage("earnings")
         print(f"  📅 {ticker} skipped — earnings {earnings_date} inside "
               f"{EARNINGS_BLACKOUT_DAYS}-day blackout window")
         return None
@@ -1156,12 +1199,14 @@ def analyse_stock(ticker: str, fii_data: list, sentiment_signals: dict,
     if levels["stop_pct"] > MAX_STOP_PCT:
         _reject(f"stop wider than {MAX_STOP_PCT:.0f}%")
         _NEAR_MISSES.append((round(score, 1), ticker + " (stop too wide)"))
+        _stage("stop_too_wide")
         return None
 
     # Filter poor R/R — blended reward must be 1.5× the structural risk
     if levels["rr_ratio"] < 1.5:
         _reject("R/R below 1.5")
         _NEAR_MISSES.append((round(score, 1), ticker + " (R/R too low)"))
+        _stage("low_rr")
         return None
 
     # ── Conviction (based on the composite 0-100 score) ─────────
@@ -1623,6 +1668,10 @@ def _run_scan_impl(test_mode: bool = False, single_ticker: str = None) -> list:
     # ── Step 6: Save and post ─────────────────────────────────
     if not test_mode:
         save_candidates(top, regime)
+        # Manual dashboard runs are priced intraday, not at the close the
+        # backtest assumes — keep them out of the comparison data.
+        if not single_ticker and os.getenv("SWING_SCAN_SOURCE") != "manual":
+            save_pool(top, regime)
         send_telegram_alert(top)
 
         # ── Step 7: Chain the AI red-team so verdicts ALWAYS accompany a
@@ -1661,6 +1710,43 @@ def _scanner_tg(html_msg: str):
         _urllib.urlopen(req, timeout=10)
     except Exception as e:
         print(f"  ⚠️  Scanner Telegram failed: {e}")
+
+
+POOL_FIELDS = ["ticker", "scan_date", "limit_price", "stop_loss", "target1", "target2",
+               "score", "scan_price", "stop_pct", "rr_ratio", "sector", "universe",
+               "earnings", "stage", "picked", "regime"]
+
+
+def save_pool(top: list, regime: dict = None, scan_date: str = None) -> Optional[str]:
+    """Write tonight's eligible pool to POOL_DIR/<scan_date>.csv.
+
+    The columns are the ones backtest.py reads, so a month of these files
+    replays as-is: `backtest.py ~/kite/data/swing_pool/*.csv`. picked=1
+    marks the stocks that were published. A re-run on the same date
+    overwrites, matching "the last run of a date counts" in log_to_recs.
+    Never raises: a scan must not fail because this file could not be written.
+    """
+    try:
+        day = scan_date or str(date.today())
+        picked = {c["ticker"] for c in top}
+        reg = ("bullish" if (regime or {}).get("bullish") else
+               "bearish" if regime else "")
+        os.makedirs(POOL_DIR, exist_ok=True)
+        path = os.path.join(POOL_DIR, f"{day}.csv")
+        tmp = path + ".tmp"
+        with open(tmp, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=POOL_FIELDS, extrasaction="ignore")
+            w.writeheader()
+            for row in _POOL:
+                w.writerow({**row, "scan_date": day, "regime": reg,
+                            "picked": 1 if row["ticker"] in picked else 0})
+        os.replace(tmp, path)
+        print(f"  ✅ Eligible pool saved: {path} ({len(_POOL)} stocks, "
+              f"{len(picked)} picked)")
+        return path
+    except Exception as e:
+        print(f"  ⚠️  Could not save the eligible pool (non-fatal): {e}")
+        return None
 
 
 def save_candidates(candidates: list, regime: dict = None):
