@@ -134,10 +134,49 @@ def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
         "exit_date": legs[-1][0],
         "outcome": outcome,
         "legs": reasons,
+        "leg_fracs": [(l[0], l[3]) for l in legs],    # (exit date, fraction) for the benchmark
         "sessions_held": len(set(l[0] for l in legs)) if legs else 0,
         "pnl_pct": round(pnl_pct, 2),
         "r_multiple": round((proceeds - entry) / risk, 2),
     }
+
+
+BENCHMARK = "^NSEI"
+
+
+def benchmark_pct(r: dict, bench: pd.DataFrame):
+    """What the Nifty did over the trade's own days, leg by leg.
+
+    Bought at the Nifty's open on the entry day, and each fraction sold at
+    the Nifty's close on the day that fraction of the trade exited — so a
+    scale-out at T1 on day 3 and the rest on day 7 is matched exactly.
+    None when the Nifty has no bar for one of those days.
+    """
+    if bench is None or bench.empty or not r.get("leg_fracs"):
+        return None
+    try:
+        start = float(bench.loc[pd.Timestamp(r["entry_date"]), "Open"])
+        out = sum(frac * (float(bench.loc[pd.Timestamp(d), "Close"]) / start - 1)
+                  for d, frac in r["leg_fracs"])
+    except (KeyError, TypeError, ZeroDivisionError):
+        return None
+    return round(out * 100, 2)
+
+
+SCORE_BANDS = [(62, "62-65"), (65, "65-70"), (70, "70-75"), (75, "75+")]
+
+
+def score_band(r: dict) -> str:
+    """'62-65', '65-70', '70-75', '75+', or '' when the row has no score."""
+    try:
+        s = float(r.get("score") or "")
+    except ValueError:
+        return ""
+    label = "<62"
+    for lo, name in SCORE_BANDS:
+        if s >= lo:
+            label = name
+    return label
 
 
 def summarise(results: list) -> str:
@@ -167,6 +206,20 @@ def summarise(results: list) -> str:
         f"  Best / worst    : {max(pcts):+.2f}%  /  {min(pcts):+.2f}%",
     ]
 
+    # Did the picks beat simply holding the index over the same days? A
+    # rising market lifts every stock, so the raw return alone can't say.
+    benched = [r for r in traded if r.get("nifty_pct") is not None]
+    if benched:
+        b_avg = sum(r["nifty_pct"] for r in benched) / len(benched)
+        mine = sum(r["pnl_pct"] for r in benched) / len(benched)
+        beat = len([r for r in benched if r["pnl_pct"] > r["nifty_pct"]])
+        out += [
+            f"  Nifty, same days: {b_avg:+.2f}% avg"
+            + (f"  ({len(benched)} of {len(traded)} trades matched)" if len(benched) != len(traded) else ""),
+            f"  vs Nifty        : {mine - b_avg:+.2f}% per trade; beat it in "
+            f"{beat}/{len(benched)} ({beat/len(benched)*100:.0f}%)",
+        ]
+
     # A repeat is the same ticker published again while an earlier signal
     # was still inside its 10-session window. The entry cron skips a
     # ticker it already holds, so these are not separate trades.
@@ -177,23 +230,31 @@ def summarise(results: list) -> str:
         out.append(f"  First signals   : {len(firsts)} (repeats left out) — win "
                    f"{f_w/len(firsts)*100:.1f}%, avg R {sum(f_rs)/len(f_rs):+.2f}")
 
-    def _group(label, key):
+    def _group(label, keyfn, order=None):
         g = {}
         for r in traded:
-            k = r.get(key) or ""
+            k = keyfn(r) or ""
             if k:
                 g.setdefault(k, []).append(r)
         if len(g) < 2:
             return
         out.append("")
         out.append(f"  By {label}:")
-        for name, group in sorted(g.items()):
+        names = sorted(g, key=(lambda n: order.index(n) if n in order else -1) if order else None)
+        for name in names:
+            group = g[name]
             g_rs = [x["r_multiple"] for x in group]
             g_w = len([x for x in group if x["pnl_pct"] > 0])
-            out.append(f"    {len(group):>4}  {name:<12} win {g_w/len(group)*100:>5.1f}%  "
-                       f"avg R {sum(g_rs)/len(g_rs):+.2f}")
-    _group("conviction", "conviction")
-    _group("market regime", "regime")
+            g_pct = sum(x["pnl_pct"] for x in group) / len(group)
+            line = (f"    {len(group):>4}  {name:<12} win {g_w/len(group)*100:>5.1f}%  "
+                    f"avg {g_pct:+.2f}%  R {sum(g_rs)/len(g_rs):+.2f}")
+            g_b = [x for x in group if x.get("nifty_pct") is not None]
+            if g_b:
+                line += f"  vs Nifty {sum(x['pnl_pct'] - x['nifty_pct'] for x in g_b)/len(g_b):+.2f}%"
+            out.append(line)
+    _group("score", score_band, ["<62"] + [n for _, n in SCORE_BANDS])
+    _group("conviction", lambda r: r.get("conviction"))
+    _group("market regime", lambda r: r.get("regime"))
 
     by = {}
     for r in traded:
@@ -261,6 +322,18 @@ def main(path: str, verbose=False):
                   f"({r['entry_date']} → {r['exit_date']})")
         else:
             print(f"  {r['ticker']:<16} {r['outcome']:<12} {r.get('note','')}")
+
+    # The index over each trade's own days, fetched once for the whole range.
+    first = min(lo for lo, _ in spans.values())
+    last = max(hi for _, hi in spans.values())
+    try:
+        bench = _fetch(BENCHMARK, first - timedelta(days=5), last + timedelta(days=40))
+    except Exception as e:
+        print(f"  ⚠️  Could not fetch {BENCHMARK} ({e}) — no index comparison")
+        bench = None
+    for r in results:
+        if r.get("r_multiple") is not None:
+            r["nifty_pct"] = benchmark_pct(r, bench)
 
     print(summarise(results))
 
