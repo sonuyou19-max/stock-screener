@@ -18,6 +18,12 @@ recs.csv — one recommendation per line, header required:
 
 scan_date is the evening the scan ran; entry is attempted the NEXT
 session, which is what the 9:15 cron does.
+
+Building recs.csv: log_to_recs.py reads the scanner's cron log
+(~/kite/swing_scan.log, every nightly scan since June 2026, all
+candidates); telegram_to_recs.py reads a Telegram export (top 5 only).
+Recommendations whose 10 sessions aren't over yet are reported OPEN and
+left out of the totals.
 """
 import csv
 import sys
@@ -98,6 +104,14 @@ def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
             held = 0.0
             break
 
+    if held > 0 and len(window) < MAX_DAYS:           # its days aren't up yet
+        last = float(window.iloc[-1]["Close"])
+        marked = (proceeds + held * last) / entry * 100 - 100
+        return {**rec, "outcome": "OPEN", "entry_date": str(window.index[0].date()),
+                "entry": round(entry, 2), "sessions_held": len(window),
+                "note": f"{len(window)} of {MAX_DAYS} sessions so far, "
+                        f"{marked:+.2f}% at the last close"}
+
     if held > 0:                                      # ran out of days
         last = window.iloc[-1]
         proceeds += held * float(last["Close"])
@@ -124,7 +138,8 @@ def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
 
 def summarise(results: list) -> str:
     traded = [r for r in results if r.get("r_multiple") is not None]
-    skipped = [r for r in results if r.get("r_multiple") is None]
+    still_open = [r for r in results if r.get("outcome") == "OPEN"]
+    skipped = [r for r in results if r.get("r_multiple") is None and r.get("outcome") != "OPEN"]
     if not traded:
         return "  No recommendation produced a fill."
 
@@ -138,14 +153,43 @@ def summarise(results: list) -> str:
         "  FORWARD TEST",
         "=" * 62,
         f"  Recommendations : {len(results)}",
-        f"  Filled          : {len(traded)}"
-        + (f"   (skipped {len(skipped)})" if skipped else ""),
+        f"  Finished        : {len(traded)}"
+        + (f"   (not filled {len(skipped)})" if skipped else "")
+        + (f"   (still open {len(still_open)}, left out)" if still_open else ""),
         f"  Win rate        : {len(wins)/len(traded)*100:.1f}%  ({len(wins)}/{len(traded)})",
         f"  Avg return      : {sum(pcts)/len(pcts):+.2f}%",
         f"  Avg R           : {sum(rs)/len(rs):+.2f}",
         f"  Total R         : {sum(rs):+.2f}",
         f"  Best / worst    : {max(pcts):+.2f}%  /  {min(pcts):+.2f}%",
     ]
+
+    # A repeat is the same ticker published again while an earlier signal
+    # was still inside its 10-session window. The entry cron skips a
+    # ticker it already holds, so these are not separate trades.
+    firsts = [r for r in traded if not r.get("repeat_of")]
+    if len(firsts) != len(traded) and firsts:
+        f_rs = [r["r_multiple"] for r in firsts]
+        f_w = len([r for r in firsts if r["pnl_pct"] > 0])
+        out.append(f"  First signals   : {len(firsts)} (repeats left out) — win "
+                   f"{f_w/len(firsts)*100:.1f}%, avg R {sum(f_rs)/len(f_rs):+.2f}")
+
+    def _group(label, key):
+        g = {}
+        for r in traded:
+            k = r.get(key) or ""
+            if k:
+                g.setdefault(k, []).append(r)
+        if len(g) < 2:
+            return
+        out.append("")
+        out.append(f"  By {label}:")
+        for name, group in sorted(g.items()):
+            g_rs = [x["r_multiple"] for x in group]
+            g_w = len([x for x in group if x["pnl_pct"] > 0])
+            out.append(f"    {len(group):>4}  {name:<12} win {g_w/len(group)*100:>5.1f}%  "
+                       f"avg R {sum(g_rs)/len(g_rs):+.2f}")
+    _group("conviction", "conviction")
+    _group("market regime", "regime")
 
     by = {}
     for r in traded:
@@ -159,9 +203,10 @@ def summarise(results: list) -> str:
                    f"avg R {sum(g_rs)/len(g_rs):+.2f}")
     if skipped:
         out.append("")
-        out.append("  Not filled:")
+        kinds = {}
         for r in skipped:
-            out.append(f"    {r['ticker']:<16} {r['outcome']}  {r.get('note','')}")
+            kinds[r["outcome"]] = kinds.get(r["outcome"], 0) + 1
+        out.append("  Not filled: " + ", ".join(f"{n} {k}" for k, n in sorted(kinds.items())))
 
     out.append("")
     out.append(f"  Expectancy: {sum(rs)/len(rs):+.2f}R per trade over {len(traded)} trades.")
@@ -179,11 +224,25 @@ def main(path: str, verbose=False):
         print("No rows in that file."); return
 
     print(f"=== Forward test — {len(recs)} recommendation(s) ===\n")
+    # One download per ticker covering all its scans, not one per row:
+    # months of scans repeat the same tickers often.
+    spans = {}
+    for rec in recs:
+        scan = pd.Timestamp(rec["scan_date"]).normalize()
+        lo, hi = spans.get(rec["ticker"], (scan, scan))
+        spans[rec["ticker"]] = (min(lo, scan), max(hi, scan))
+    cache = {}
     results = []
     for rec in recs:
         scan = pd.Timestamp(rec["scan_date"]).normalize()
-        bars = _fetch(rec["ticker"], scan - timedelta(days=5),
-                      scan + timedelta(days=40))
+        if rec["ticker"] not in cache:
+            lo, hi = spans[rec["ticker"]]
+            cache[rec["ticker"]] = _fetch(rec["ticker"], lo - timedelta(days=5),
+                                          hi + timedelta(days=40))
+        full = cache[rec["ticker"]]
+        bars = (full[(full.index >= scan - timedelta(days=5)) &
+                     (full.index <= scan + timedelta(days=40))]
+                if not full.empty else full)
         if bars.empty:
             results.append({**rec, "outcome": "NO_DATA", "note": "no price history"})
             print(f"  {rec['ticker']:<16} NO DATA")
