@@ -122,7 +122,10 @@ rejected the highest-scoring setups for being volatile.
   `swing_attribution.py` collapses them; counting rows double-counts.
 - **`swing_candidates.json` is overwritten nightly.** Past
   recommendations survive only in `swing_candidates_archive.json` (added
-  Dec 2026) and in Telegram history before that.
+  Dec 2026) and in Telegram history before that. Every stock that
+  cleared the hard gates, picked or not, is saved per night to
+  `$DATA_DIR/swing_pool/<date>.csv` (from Dec 2026) — the baseline the
+  top 10 must beat; `backtest.py` replays those files directly.
 - **A wrapper that `export`s a variable beats `.env`.** Nine `run_*.sh`
   exported `API_URL` pointing at Railway, so after the move the swing
   scanner and AI jobs kept writing there while `.env` said localhost.
