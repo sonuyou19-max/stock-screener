@@ -41,7 +41,11 @@ def _fetch(ticker: str, start, end) -> pd.DataFrame:
     if df.empty:
         return df
     df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-    return df
+    # yfinance sometimes returns a row with no prices (a half-formed
+    # current day, a gap in its data). A NaN close made the trade's P&L
+    # NaN and every total after it, and NaN highs/lows silently fail every
+    # stop and target check. A bar without prices is not a session.
+    return df.dropna(subset=["Open", "High", "Low", "Close"])
 
 
 def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
