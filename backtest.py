@@ -150,6 +150,20 @@ def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
 
 
 BENCHMARK = "^NSEI"
+# The scanner trades mostly mid-, small- and microcaps, so the Nifty 50
+# alone can make good stock picking look bad when large caps lead. The
+# first of these that Yahoo serves is used as the second yardstick.
+SMALLCAP_BENCHMARKS = [("Smallcap 100", "^CNXSC"),
+                       ("Smallcap 250", "NIFTYSMLCAP250.NS"),
+                       ("Midcap 50", "^NSEMDCP50")]
+
+# Columns the scanner's nightly pool file carries (Dec 2026 on): each part
+# of the score and how stretched the stock already was. "By signal" splits
+# finished trades into thirds on each and shows the average R of each third.
+FEATURES = ["score", "sig_momentum", "sig_volume", "sig_macd", "sig_sentiment",
+            "sig_rsi", "sig_bollinger", "sig_fii", "rsi", "vol_ratio",
+            "pct_above_20dma", "ret_5d", "stop_pct", "rr_ratio"]
+MIN_FEATURE_ROWS = 15
 
 
 def benchmark_pct(r: dict, bench: pd.DataFrame):
@@ -200,7 +214,34 @@ def pool_group(r: dict) -> str:
     return "passed, not top" if stage == "passed" else stage
 
 
-def summarise(results: list) -> str:
+def _num_or_none(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None          # NaN → None
+
+
+def feature_thirds(traded: list) -> list:
+    """Lines for "By signal": avg R in the low / middle / high third of each
+    feature. Skips a feature with too few values or no spread (FII is the
+    same for every stock on a night, so it only varies across nights)."""
+    out = []
+    for feat in FEATURES:
+        rows = [(v, r["r_multiple"]) for r in traded
+                if (v := _num_or_none(r.get(feat))) is not None]
+        if len(rows) < MIN_FEATURE_ROWS or len({v for v, _ in rows}) < 3:
+            continue
+        rows.sort(key=lambda x: x[0])
+        n = len(rows)
+        cuts = [rows[:n // 3], rows[n // 3: 2 * n // 3], rows[2 * n // 3:]]
+        avg = [sum(r for _, r in c) / len(c) for c in cuts]
+        out.append(f"    {feat:<16} {avg[0]:+.2f}  {avg[1]:+.2f}  {avg[2]:+.2f}"
+                   f"   (high − low {avg[2] - avg[0]:+.2f}, n={n})")
+    return out
+
+
+def summarise(results: list, small_label: str = "Smallcap") -> str:
     traded = [r for r in results if r.get("r_multiple") is not None]
     still_open = [r for r in results if r.get("outcome") == "OPEN"]
     skipped = [r for r in results if r.get("r_multiple") is None and r.get("outcome") != "OPEN"]
@@ -229,15 +270,17 @@ def summarise(results: list) -> str:
 
     # Did the picks beat simply holding the index over the same days? A
     # rising market lifts every stock, so the raw return alone can't say.
-    benched = [r for r in traded if r.get("nifty_pct") is not None]
-    if benched:
-        b_avg = sum(r["nifty_pct"] for r in benched) / len(benched)
+    for key, name in (("nifty_pct", "Nifty"), ("small_pct", small_label)):
+        benched = [r for r in traded if r.get(key) is not None]
+        if not benched:
+            continue
+        b_avg = sum(r[key] for r in benched) / len(benched)
         mine = sum(r["pnl_pct"] for r in benched) / len(benched)
-        beat = len([r for r in benched if r["pnl_pct"] > r["nifty_pct"]])
+        beat = len([r for r in benched if r["pnl_pct"] > r[key]])
         out += [
-            f"  Nifty, same days: {b_avg:+.2f}% avg"
+            f"  {name + ', same days':<16}: {b_avg:+.2f}% avg"
             + (f"  ({len(benched)} of {len(traded)} trades matched)" if len(benched) != len(traded) else ""),
-            f"  vs Nifty        : {mine - b_avg:+.2f}% per trade; beat it in "
+            f"  {'vs ' + name:<16}: {mine - b_avg:+.2f}% per trade; beat it in "
             f"{beat}/{len(benched)} ({beat/len(benched)*100:.0f}%)",
         ]
 
@@ -272,11 +315,18 @@ def summarise(results: list) -> str:
             g_b = [x for x in group if x.get("nifty_pct") is not None]
             if g_b:
                 line += f"  vs Nifty {sum(x['pnl_pct'] - x['nifty_pct'] for x in g_b)/len(g_b):+.2f}%"
+            g_s = [x for x in group if x.get("small_pct") is not None]
+            if g_s:
+                line += f"  vs Small {sum(x['pnl_pct'] - x['small_pct'] for x in g_s)/len(g_s):+.2f}%"
             out.append(line)
     _group("score", score_band, ["<62"] + [n for _, n in SCORE_BANDS])
     _group("conviction", lambda r: r.get("conviction"))
     _group("market regime", lambda r: r.get("regime"))
     _group("pool group", pool_group, POOL_ORDER)
+
+    thirds = feature_thirds(traded)
+    if thirds:
+        out += ["", "  By signal — avg R in its lowest / middle / highest third:"] + thirds
 
     by = {}
     for r in traded:
@@ -357,11 +407,24 @@ def main(paths, verbose=False):
     except Exception as e:
         print(f"  ⚠️  Could not fetch {BENCHMARK} ({e}) — no index comparison")
         bench = None
+    small, small_label = None, "Smallcap"
+    for label, sym in SMALLCAP_BENCHMARKS:
+        try:
+            df = _fetch(sym, first - timedelta(days=5), last + timedelta(days=40))
+        except Exception:
+            df = None
+        if df is not None and not df.empty:
+            small, small_label = df, label
+            print(f"  Small-cap yardstick: {label} ({sym})")
+            break
+    else:
+        print("  ⚠️  No small-cap index available from Yahoo — Nifty comparison only")
     for r in results:
         if r.get("r_multiple") is not None:
             r["nifty_pct"] = benchmark_pct(r, bench)
+            r["small_pct"] = benchmark_pct(r, small)
 
-    print(summarise(results))
+    print(summarise(results, small_label))
 
 
 if __name__ == "__main__":

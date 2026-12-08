@@ -1166,6 +1166,16 @@ def analyse_stock(ticker: str, fii_data: list, sentiment_signals: dict,
             "universe":    slice_name,
             "earnings":    earnings_within_blackout(ticker) or "",
             "stage":       "passed",
+            # The parts of the score, and how stretched the stock already
+            # was, so a later backtest can ask which ones predict returns.
+            **{f"sig_{k}": round(float(v.get("strength", 0)), 1)
+               for k, v in signals.items()},
+            "rsi":             rsi,
+            "vol_ratio":       vol["ratio"],
+            "pct_above_20dma": (round((curr / bb["middle"] - 1) * 100, 2)
+                                if bb.get("middle") else ""),
+            "ret_5d":          (round((curr / float(closes.iloc[-6]) - 1) * 100, 2)
+                                if len(closes) > 5 else ""),
         }
         _POOL.append(pool_row)
     except Exception as e:
@@ -1714,7 +1724,9 @@ def _scanner_tg(html_msg: str):
 
 POOL_FIELDS = ["ticker", "scan_date", "limit_price", "stop_loss", "target1", "target2",
                "score", "scan_price", "stop_pct", "rr_ratio", "sector", "universe",
-               "earnings", "stage", "picked", "regime"]
+               "earnings", "stage", "picked", "regime"] + \
+              [f"sig_{k}" for k in SIGNAL_WEIGHTS] + \
+              ["rsi", "vol_ratio", "pct_above_20dma", "ret_5d"]
 
 
 def save_pool(top: list, regime: dict = None, scan_date: str = None) -> Optional[str]:
