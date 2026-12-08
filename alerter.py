@@ -232,7 +232,10 @@ def get_current_price(ticker: str) -> Optional[float]:
 # ── Mid-month Macro Alert Thresholds ─────────
 MACRO_THRESHOLDS = {
     "crude_high":        100.0,    # Brent > $100/bbl
-    "usdinr_stress":     88.0,     # USD/INR > 88
+    # Rupee: a sharp fall, not a level. A fixed "above 88" fired every day
+    # once the rupee settled past it, which made it noise.
+    "usdinr_move_pct":   1.0,      # USD/INR up ≥1% over the last 5 sessions
+    "usdinr_lookback":   5,
     "fii_extreme_sell": -15_000,   # FII 10d net < -₹15,000 Cr
     "sp500_crash":       -8.0,     # S&P 500 30d < -8%
 }
@@ -275,17 +278,21 @@ def detect_macro_alerts() -> list:
 
     # ── 2. USD/INR ────────────────────────────────────────────
     try:
-        fx_hist = yf.Ticker("INR=X").history(period="2d")
-        if not fx_hist.empty:
-            usdinr = round(float(fx_hist["Close"].iloc[-1]), 2)
-            if usdinr > MACRO_THRESHOLDS["usdinr_stress"]:
+        fx_hist = yf.Ticker("INR=X").history(period="1mo")
+        closes = fx_hist["Close"].dropna() if not fx_hist.empty else []
+        lb = MACRO_THRESHOLDS["usdinr_lookback"]
+        if len(closes) > lb:
+            usdinr = round(float(closes.iloc[-1]), 2)
+            then = float(closes.iloc[-1 - lb])
+            move = (usdinr / then - 1) * 100
+            if move >= MACRO_THRESHOLDS["usdinr_move_pct"]:
                 macro_alerts.append({
                     "type":    "macro",
                     "emoji":   "💱",
-                    "title":   f"Rupee Stress Alert — ₹{usdinr}/USD",
+                    "title":   f"Rupee Stress Alert — ₹{usdinr}/USD, {move:+.1f}% in {lb} days",
                     "message": (
-                        f"USD/INR has crossed {MACRO_THRESHOLDS['usdinr_stress']} "
-                        f"(currently ₹{usdinr}). "
+                        f"The rupee has fallen sharply: USD/INR {then:.2f} → {usdinr} "
+                        f"({move:+.1f}%) over the last {lb} sessions. "
                         f"FII outflows may accelerate. "
                         f"IT stocks may get short-term boost (export earnings). "
                         f"Green Energy at risk (import costs). Review stop-losses."
