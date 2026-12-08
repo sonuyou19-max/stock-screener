@@ -27,12 +27,21 @@ if __name__ == "__main__":
 
     portfolio_path = args.portfolio or find_latest_portfolio()
     if not portfolio_path:
-        print("❌ No portfolio file found. Run screener.py first.")
+        print("❌ Could not read live holdings from the API (/portfolio/live).")
         exit(1)
 
-    check_and_alert(
-        portfolio_path,
-        send_email = not args.no_email,
-        test_mode  = args.test_email,
-        force_run  = args.force,
-    )
+    try:
+        check_and_alert(
+            portfolio_path,
+            send_email = not args.no_email,
+            test_mode  = args.test_email,
+            force_run  = args.force,
+        )
+    finally:
+        # The live-holdings copy is a temp file; a cron every 10 min would pile them up.
+        if not args.portfolio:
+            import os
+            try:
+                os.unlink(portfolio_path)
+            except OSError:
+                pass

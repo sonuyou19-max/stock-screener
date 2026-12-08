@@ -34,7 +34,6 @@ import json
 import os
 import argparse
 import time
-import glob
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from datetime import datetime, date
@@ -426,7 +425,7 @@ def detect_alerts(portfolio: dict) -> dict:
         "profit":    [],
         "ok":        [],
         "errors":    [],
-        "timestamp": datetime.now().strftime("%d %B %Y, %I:%M %p IST"),
+        "timestamp": datetime.now(IST).strftime("%d %B %Y, %I:%M %p IST"),
         "any_alerts": False,
     }
 
@@ -739,50 +738,40 @@ def send_alert(subject: str, html_body: str) -> bool:
 # ─────────────────────────────────────────────
 
 def find_latest_portfolio(search_dirs: list = None) -> Optional[str]:
-    """Find the most recent portfolio JSON file, or fetch from API."""
+    """What you actually hold, from the API's /portfolio/live, saved to a
+    temp file for check_and_alert(). None when it can't be read.
+
+    Only real holdings. This used to look for portfolio_*.json files on
+    disk first; those are the monthly screener's *recommendations*
+    (portfolio_YYYYMM.json, portfolio_picks.json). On Railway the tracker
+    ran without them and fell through to the API, but on the VPS every job
+    shares DATA_DIR, so it alerted "exit now" on stocks never bought. Pass
+    --portfolio to check a particular file on purpose. search_dirs is
+    accepted for old callers and ignored.
+    """
     import os as _os
-    data_dir = _os.getenv("DATA_DIR", ".")
-    if search_dirs is None:
-        search_dirs = [data_dir, "./outputs", "/mnt/user-data/outputs", "."]
-
-    files = []
-    for d in search_dirs:
-        files.extend(glob.glob(_os.path.join(d, "portfolio_*.json")))
-
-    if files:
-        return sorted(files)[-1]
-
-    # Fallback: fetch from API and save to temp file
-    api_url = _os.getenv("API_URL", "https://web-production-50eee.up.railway.app")
+    import json as _json
+    import tempfile as _tmp
+    import urllib.request as _ur
+    api_url = _os.getenv("API_URL", "http://127.0.0.1:8080").rstrip("/")
     try:
-        import urllib.request as _ur
-        import json as _json
-        import tempfile as _tmp
-        print(f"  📡 No local portfolio found — fetching from API...")
         with _ur.urlopen(f"{api_url}/portfolio/live", timeout=15) as r:
             text = r.read().decode()
-            # Strip NaN values
-            text = text.replace(":NaN", ":null").replace(":Infinity", ":null")
-            data = _json.loads(text)
-        # Reject if error response
-        if isinstance(data, dict) and "error" in data:
-            # Fall back to legacy endpoint
-            with _ur.urlopen(f"{api_url}/portfolio/latest", timeout=15) as r:
-                text = r.read().decode()
-                text = text.replace(":NaN", ":null").replace(":Infinity", ":null")
-                data = _json.loads(text)
-        # Save to temp file
-        tmp = _tmp.NamedTemporaryFile(
-            mode="w", suffix=".json",
-            prefix="portfolio_api_", delete=False
-        )
-        _json.dump(data, tmp)
-        tmp.close()
-        print(f"  ✅ Portfolio loaded from API → {tmp.name}")
-        return tmp.name
+        text = text.replace(":NaN", ":null").replace(":Infinity", ":null")
+        data = _json.loads(text)
     except Exception as e:
-        print(f"  ⚠️  Could not fetch portfolio from API: {e}")
+        print(f"  ⚠️  Could not fetch live holdings from API: {e}")
         return None
+    if not isinstance(data, dict) or "error" in data:
+        print(f"  ⚠️  /portfolio/live returned no holdings data: {str(data)[:120]}")
+        return None
+    tmp = _tmp.NamedTemporaryFile(mode="w", suffix=".json",
+                                  prefix="portfolio_live_api_", delete=False)
+    _json.dump(data, tmp)
+    tmp.close()
+    n = sum(len(b.get("stocks", [])) for b in data.values() if isinstance(b, dict))
+    print(f"  ✅ Live holdings loaded from API: {n} position(s)")
+    return tmp.name
 
 
 # ─────────────────────────────────────────────
@@ -1019,12 +1008,21 @@ if __name__ == "__main__":
 
     portfolio_path = args.portfolio or find_latest_portfolio()
     if not portfolio_path:
-        print("❌ No portfolio file found. Run screener.py first.")
+        print("❌ Could not read live holdings from the API (/portfolio/live).")
         exit(1)
 
-    check_and_alert(
-        portfolio_path,
-        send_email = not args.no_email,
-        test_mode  = args.test,
-        force_run  = args.force,
-    )
+    try:
+        check_and_alert(
+            portfolio_path,
+            send_email = not args.no_email,
+            test_mode  = args.test,
+            force_run  = args.force,
+        )
+    finally:
+        # The live-holdings copy is a temp file; a cron every 10 min would pile them up.
+        if not args.portfolio:
+            import os
+            try:
+                os.unlink(portfolio_path)
+            except OSError:
+                pass
