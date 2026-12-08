@@ -152,10 +152,12 @@ def simulate(rec: dict, bars: pd.DataFrame, verbose=False) -> dict:
 BENCHMARK = "^NSEI"
 # The scanner trades mostly mid-, small- and microcaps, so the Nifty 50
 # alone can make good stock picking look bad when large caps lead. The
-# first of these that Yahoo serves is used as the second yardstick.
-SMALLCAP_BENCHMARKS = [("Smallcap 100", "^CNXSC"),
-                       ("Smallcap 250", "NIFTYSMLCAP250.NS"),
+# first of these that covers the backtest's dates is the second yardstick.
+# ^CNXSC (Smallcap 100) is not in the list: Yahoo returns stray bars for it,
+# enough to look available, none on the trade dates (checked Dec 2026).
+SMALLCAP_BENCHMARKS = [("Smallcap 250", "NIFTYSMLCAP250.NS"),
                        ("Midcap 50", "^NSEMDCP50")]
+MIN_BENCH_COVERAGE = 0.9   # share of the Nifty's sessions the index must have
 
 # Columns the scanner's nightly pool file carries (Dec 2026 on): each part
 # of the score and how stretched the stock already was. "By signal" splits
@@ -413,10 +415,17 @@ def main(paths, verbose=False):
             df = _fetch(sym, first - timedelta(days=5), last + timedelta(days=40))
         except Exception:
             df = None
-        if df is not None and not df.empty:
-            small, small_label = df, label
-            print(f"  Small-cap yardstick: {label} ({sym})")
-            break
+        if df is None or df.empty:
+            continue
+        if bench is not None and not bench.empty:
+            cover = len(set(df.index) & set(bench.index)) / len(bench.index)
+            if cover < MIN_BENCH_COVERAGE:
+                print(f"  Small-cap {label} ({sym}) has bars on only {cover:.0%} "
+                      f"of trading days — skipped")
+                continue
+        small, small_label = df, label
+        print(f"  Small-cap yardstick: {label} ({sym})")
+        break
     else:
         print("  ⚠️  No small-cap index available from Yahoo — Nifty comparison only")
     for r in results:
